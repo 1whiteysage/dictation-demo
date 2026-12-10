@@ -7,36 +7,23 @@
 <title>Диктування в браузері</title>
 <style>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; color: #1b1b1b; background: #fff; }
-  h1 { font-size: 1.4rem; margin-bottom: .2rem; }
-  button { font: inherit; padding: .7rem 1.1rem; border-radius: 8px; border: 1px solid #888; background: #f4f4f4; color: inherit; cursor: pointer; }
+  .langs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; margin-bottom: .8rem; }
+  button { font: inherit; padding: .9rem .4rem; border-radius: 8px; border: 1px solid #888; background: #f4f4f4; color: inherit; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
   button:focus-visible { outline: 3px solid #1565c0; outline-offset: 2px; }
-  .langs button[aria-pressed="true"] { background: #1b1b1b; color: #fff; border-color: #1b1b1b; }
-  #rec { width: 100%; font-size: 1.15rem; }
-  #rec.on { background: #c62828; color: #fff; border-color: #c62828; }
-  #text { min-height: 10rem; width: 100%; box-sizing: border-box; font: inherit; padding: .6rem; border-radius: 8px; border: 1px solid #aaa; }
-  .note { color: #555; font-size: .9rem; }
-  .row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin: .8rem 0; }
+  button.on { background: #c62828; color: #fff; border-color: #c62828; }
+  #text { min-height: 12rem; width: 100%; box-sizing: border-box; font: inherit; padding: .6rem; border-radius: 8px; border: 1px solid #aaa; }
+  #status { color: #555; font-size: .9rem; }
 </style>
 </head>
 <body>
-<h1>Диктування в браузері</h1>
-<p class="note">Розпізнавання працює на вашому пристрої. Звук нікуди не надсилається.</p>
-
-<p id="status" class="note" role="status">Завантажую модель (36 МБ). Перший раз це займає до хвилини.</p>
-
-<div class="row langs" role="group" aria-label="Мова диктування">
-  <button data-lang="uk" aria-pressed="true">Українська</button>
-  <button data-lang="ru" aria-pressed="false">Русский</button>
-  <button data-lang="en" aria-pressed="false">English</button>
+<div class="langs" role="group" aria-label="Мова диктування">
+  <button data-lang="uk" disabled>Українська</button>
+  <button data-lang="ru" disabled>Русский</button>
+  <button data-lang="en" disabled>English</button>
 </div>
-
-<div class="row"><button id="rec" disabled>● Записати</button></div>
-<textarea id="text" aria-label="Розпізнаний текст" placeholder="Натисніть «Записати», скажіть фразу, натисніть «Стоп»."></textarea>
-<div class="row">
-  <button id="clear">Очистити</button>
-  <span id="time" class="note"></span>
-</div>
+<textarea id="text" aria-label="Розпізнаний текст"></textarea>
+<p id="status" role="status">Завантаження…</p>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -46,17 +33,14 @@ const waiting = new Map();
 worker.onmessage = ev => { const w = waiting.get(ev.data.id); waiting.delete(ev.data.id); ev.data.error ? w.reject(new Error(ev.data.error)) : w.resolve(ev.data); };
 const call = (msg, transfer) => new Promise((resolve, reject) => { const id = ++seq; waiting.set(id, { resolve, reject }); worker.postMessage({ id, ...msg }, transfer || []); });
 
-call({ type: "load", base: new URL(".", location.href).href, model: "models/en-ru-uk.tzf.gz" }).then(() => {
-  $("status").textContent = "Модель готова.";
-  $("rec").disabled = false;
-}).catch(e => { $("status").textContent = "Не вдалося завантажити модель: " + e.message; });
+const buttons = [...document.querySelectorAll("[data-lang]")];
+const say = t => { $("status").textContent = t; };
+const enable = on => buttons.forEach(b => { b.disabled = !on; });
 
-let lang = "uk";
-for (const b of document.querySelectorAll("[data-lang]")) b.onclick = () => {
-  lang = b.dataset.lang;
-  for (const o of document.querySelectorAll("[data-lang]")) o.setAttribute("aria-pressed", o === b);
-};
-$("clear").onclick = () => { $("text").value = ""; $("time").textContent = ""; };
+call({ type: "load", base: new URL(".", location.href).href, model: "models/en-ru-uk.tzf.gz" }).then(() => {
+  say("");
+  enable(true);
+}).catch(e => say("Не вдалося завантажити модель: " + e.message));
 
 // Пишемо з рідною частотою пристрою і перераховуємо в 16 кГц після запису: так працює в усіх браузерах.
 async function to16k(chunks, rate) {
@@ -72,15 +56,18 @@ async function to16k(chunks, rate) {
   return (await off.startRendering()).getChannelData(0).slice();
 }
 
-let rec = null; // { ctx, stream, chunks }
-$("rec").onclick = async () => {
-  $("rec").disabled = true;
-  try { rec ? await stop() : await start(); }
-  catch (e) { $("time").textContent = "Помилка: " + e.message; }
-  $("rec").disabled = false;
+// Кнопка мови починає запис, повторне натискання зупиняє його.
+let rec = null; // { ctx, stream, chunks, button, label }
+for (const b of buttons) b.onclick = async () => {
+  enable(false);
+  try { rec ? await stop() : await start(b); }
+  catch (e) { say("Помилка: " + e.message); }
+  if (rec) rec.button.disabled = false;
+  else enable(true);
 };
 
-async function start() {
+async function start(button) {
+  say("");
   if (!navigator.mediaDevices) throw new Error("браузер не дає доступу до мікрофона. Відкрийте сторінку в Chrome або Safari.");
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
   const ctx = new AudioContext();
@@ -90,27 +77,25 @@ async function start() {
   const chunks = [];
   node.port.onmessage = ev => chunks.push(ev.data);
   ctx.createMediaStreamSource(stream).connect(node);
-  rec = { ctx, stream, chunks };
-  $("rec").classList.add("on");
-  $("rec").textContent = "■ Стоп";
-  $("time").textContent = "Говоріть…";
+  rec = { ctx, stream, chunks, button, label: button.textContent };
+  button.classList.add("on");
+  button.textContent = "■ Стоп";
 }
 
 async function stop() {
-  const { ctx, stream, chunks } = rec;
+  const { ctx, stream, chunks, button, label } = rec;
   rec = null;
   stream.getTracks().forEach(t => t.stop());
   const rate = ctx.sampleRate;
   await ctx.close();
-  $("rec").classList.remove("on");
-  $("rec").textContent = "● Записати";
-  if (!chunks.length) { $("time").textContent = "Звук не записався. Спробуйте ще раз."; return; }
-  $("time").textContent = "Розпізнаю…";
+  button.classList.remove("on");
+  button.textContent = label;
+  if (!chunks.length) { say("Звук не записався. Спробуйте ще раз."); return; }
+  say("Розпізнаю…");
   const pcm = await to16k(chunks, rate);
-  const sec = pcm.length / 16000;
-  const r = await call({ type: "recognize", pcm, lang }, [pcm.buffer]);
+  const r = await call({ type: "recognize", pcm, lang: button.dataset.lang }, [pcm.buffer]);
   if (r.text) $("text").value += ($("text").value ? " " : "") + r.text;
-  $("time").textContent = r.text ? `${sec.toFixed(1)} с звуку, розпізнано за ${(r.ms / 1000).toFixed(1)} с` : "Мову не розпізнано.";
+  say(r.text ? "" : "Мову не розпізнано.");
 }
 </script>
 </body>
